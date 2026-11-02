@@ -44,6 +44,15 @@ _RESPAWN_GUARD_PR_URL_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Run outcomes that prove the latest attempt SUCCEEDED — the card moved on.
+# ``last_failure_error`` is only ever stamped by a failed attempt and
+# ``request_review`` deliberately preserves it (the failure streak is reset by
+# ``complete_task`` alone), so after a recovered attempt its text is stale
+# history, not this run's blocker (#119070: a rate-limited requeue followed by a
+# successful review handoff was parked as ``blocker_auth`` forever). No run at
+# all (``latest_outcome is None``) keeps the old fail-closed behaviour.
+_RESPAWN_SUCCESS_OUTCOMES = frozenset({"completed", "review_requested"})
+
 
 def check_respawn_guard(
     conn: sqlite3.Connection, task_id: str, *, lane: str = "ready",
@@ -60,7 +69,7 @@ def check_respawn_guard(
     picked by ``_blocker_evidence`` matches a quota/auth pattern while the
     task's ``last_failure_error`` stamp still stands — ``unblock_task``,
     ``complete_task`` or ``assign_task`` to a different profile NULLs the stamp, and a cleared
-    stamp is the operator's "retry"; the breaker still trips eventually), then
+    stamp is the operator's "retry"; the breaker still trips eventually — skipped when the latest run is a success terminal, whose stamp is stale history from an earlier attempt, #119070), then
     for the ready lane only ``"recent_success"`` (completed run within the window, unless
     a re-queue event arrived after it — a deliberate re-run) and ``"active_pr"``
     (PR URL in a recent comment; re-spawning risks a duplicate PR — unless a
@@ -125,6 +134,21 @@ def check_respawn_guard(
     err = _blocker_evidence(row["last_failure_error"], latest_run)
     latest_outcome = latest_run["outcome"] if latest_run is not None else None
     if err and latest_outcome != "crashed" and not infrastructure and _RESPAWN_BLOCKER_RE.search(err):
+        return "blocker_auth"
+    # Stale-stamp fail-closed belt (carried patch line, #119070 family): when the
+    # latest run is NOT a success terminal (a success terminal alone proves the
+    # card recovered, and its stamp is then stale history from an earlier
+    # attempt, #119070) nor ``crashed`` (context, not diagnosis, #117097) and no
+    # infrastructure refusal is in play, a blocker-pattern ``last_failure_error``
+    # stamp must NOT be read as cleared — a plain crash/reclaim/blocked run never
+    # re-stamps it, and fail-closed beats a blind respawn loop. Strict union with
+    # the evidence gate above: never looser than either reading.
+    stamp_text = _kb._lossy_text(row["last_failure_error"]) or ""
+    if (stamp_text
+            and latest_outcome not in _RESPAWN_SUCCESS_OUTCOMES
+            and latest_outcome != "crashed"
+            and not infrastructure
+            and _RESPAWN_BLOCKER_RE.search(stamp_text)):
         return "blocker_auth"
 
     # Review-lane spawns stop here: a recent completed run and a fresh PR URL

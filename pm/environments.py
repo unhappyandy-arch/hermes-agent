@@ -354,6 +354,60 @@ def venv_abi_problem(venv_root: Path) -> str | None:
     return None
 
 
+def _recorded_fact(project_root: Path, name: str = "venv") -> dict:
+    """facts.json 里某个包的记录；读不到就 ``{}``（消费点只做比对，不负责报错）。"""
+    try:
+        data = json.loads(runtime_facts_path(project_root).read_text(encoding="utf-8-sig"))
+        fact = data.get("packages", {}).get(name)
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return fact if isinstance(fact, dict) else {}
+
+
+def recorded_abi_problem(project_root: Path, venv_root: Path | None = None, *,
+                         fact: dict | None = None) -> str | None:
+    """记录里的 ``abi_tag``/``python`` 与本解释器不一致时的原因；一致返回 ``None``。
+
+    ZZR t_f8d88965（找茬 t_7486642d §四-3）：``abi_tag`` 的**唯一消费点**。这两个字段
+    此前只由 ``pm.install._commit_selection``（登记时 setdefault）与
+    ``pm.lock.Facts.record_state``（写进 facts.json）写入，全仓没有读取点，于是「一次错
+    ABI 登记」被 ``_runtime_state_matches`` 命中后的短路无限静默沿用。本函数供两处共用，
+    避免各写一套比对：
+
+    * B2：``pm.install._commit_selection`` 在 ``current=True``（stamp 命中）时复核；
+    * B1：``gateway.run._ensure_windows_gateway_venv_imports`` 在 committed 早退前复核。
+
+    只读 facts 记录与 ``pyvenv.cfg``（各一次小文件读取），**不扫 site-packages**：全盘
+    pyd 扫描仍是 :func:`venv_abi_problem` 的活（登记/垫包时刻用）。启动路径每次都要调，
+    必须便宜。把问题变成可行动的失败/告警（指向 ``pm install --repair``）是调用方的事。
+    """
+    root = Path(project_root)
+    venv = selected_venv(root) if venv_root is None else Path(venv_root)
+    if fact is None:
+        fact = _recorded_fact(root)
+    cache_tag = (sys.implementation.cache_tag or "").lower()
+    if isinstance(fact, dict):
+        tag = fact.get("abi_tag")
+        if isinstance(tag, str) and tag.strip() and cache_tag and tag.strip().lower() != cache_tag:
+            return (f"ABI 漂移: facts.json 记录 abi_tag={tag.strip()} ≠ 现解释器 {cache_tag}"
+                    f"（{root} 的依赖环境不是本解释器生成的）")
+        recorded_python = fact.get("python")
+        if isinstance(recorded_python, str) and recorded_python.strip():
+            parts = recorded_python.strip().split(".")
+            try:
+                recorded_minor = (int(parts[0]), int(parts[1]))
+            except (IndexError, ValueError):
+                recorded_minor = None
+            if recorded_minor is not None and recorded_minor != sys.version_info[:2]:
+                return (f"ABI 漂移: facts.json 记录 python={recorded_python.strip()} ≠ 现解释器 "
+                        f"{sys.version_info.major}.{sys.version_info.minor}")
+    found = venv_python_version(venv)
+    if found is not None and found != sys.version_info[:2]:
+        return (f"环境损坏: venv Python {found[0]}.{found[1]} ≠ 现解释器 "
+                f"{sys.version_info.major}.{sys.version_info.minor} ({venv})")
+    return None
+
+
 def _recorded_venv(project_root: Path) -> Path | None:
     path = runtime_facts_path(project_root)
     try:

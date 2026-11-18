@@ -45,13 +45,19 @@ _RESPAWN_GUARD_PR_URL_RE = re.compile(
 )
 
 # Run outcomes that prove the latest attempt SUCCEEDED — the card moved on.
-# ``last_failure_error`` is only ever stamped by a failed attempt and
-# ``request_review`` deliberately preserves it (the failure streak is reset by
-# ``complete_task`` alone), so after a recovered attempt its text is stale
-# history, not this run's blocker (#119070: a rate-limited requeue followed by a
-# successful review handoff was parked as ``blocker_auth`` forever). No run at
-# all (``latest_outcome is None``) keeps the old fail-closed behaviour.
-_RESPAWN_SUCCESS_OUTCOMES = frozenset({"completed", "review_requested"})
+# ``last_failure_error`` is only ever stamped by a failed attempt and both
+# ``request_review`` and ``request_changes`` deliberately preserve it (the
+# failure streak is reset by ``complete_task`` alone), so after a recovered or
+# review-closed attempt its text is stale history, not this run's blocker.
+# ``review_requested``: #119070 — a rate-limited requeue followed by a
+# successful review handoff was parked as ``blocker_auth`` forever.
+# ``changes_requested``: same family on the ready lane — the reviewer run
+# itself finished fine, and ``request_changes`` hands the card back with the
+# old text still stamped, so the implementer could never be respawned.
+# No run at all (``latest_outcome is None``) keeps the old fail-closed behaviour.
+_RESPAWN_SUCCESS_OUTCOMES = frozenset(
+    {"completed", "review_requested", "changes_requested"}
+)
 
 
 def check_respawn_guard(
@@ -138,7 +144,8 @@ def check_respawn_guard(
     # Stale-stamp fail-closed belt (carried patch line, #119070 family): when the
     # latest run is NOT a success terminal (a success terminal alone proves the
     # card recovered, and its stamp is then stale history from an earlier
-    # attempt, #119070) nor ``crashed`` (context, not diagnosis, #117097) and no
+    # attempt — ``review_requested`` #119070 and ``changes_requested`` on the
+    # ready lane are the same family) nor ``crashed`` (context, not diagnosis, #117097) and no
     # infrastructure refusal is in play, a blocker-pattern ``last_failure_error``
     # stamp must NOT be read as cleared — a plain crash/reclaim/blocked run never
     # re-stamps it, and fail-closed beats a blind respawn loop. Strict union with

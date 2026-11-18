@@ -867,8 +867,14 @@ def _target_selection(package, fact: dict, *, extras, inputs: dict, repair: bool
 
 
 def _commit_selection(package, facts: Facts, change, *, enabled: list[str], stamp: str, inputs: dict,
-                      current: bool, repair: bool, explicit: bool, skip_invalid_secondary: bool = False) -> None:
-    """Build (unless current), publish the plugin change, then record the selection."""
+                      current: bool, repair: bool, explicit: bool, skip_invalid_secondary: bool = False,
+                      fact: dict | None = None) -> None:
+    """Build (unless current), publish the plugin change, then record the selection.
+
+    ``current`` (the recorded stamp still matches) skips the rebuild, but never the ABI
+    recheck: a stale record naming another interpreter's environment would otherwise be
+    reused silently for every later sync (t_f8d88965 / 找茬 t_7486642d §四-1).
+    """
     from pm import receipt
     from hermes_cli.runtime_state import finish_publication, recover_publication
 
@@ -896,6 +902,24 @@ def _commit_selection(package, facts: Facts, change, *, enabled: list[str], stam
                 result.setdefault("abi_tag", sys.implementation.cache_tag or "")
                 flush_before_selecting()
             facts.record_state("venv", stamp, enabled, **result)
+        else:
+            # t_f8d88965 B2 复核（找茬 t_7486642d §四-1）：stamp 命中（current=True）不再是
+            # 跳过 ABI 复核的理由——一次错 ABI 登记会被这里的短路无限静默沿用。判据与 B1
+            # 共用 pm.environments.recorded_abi_problem（abi_tag 的消费点），不一致即
+            # fail-closed，宁可让同步报错也不让坏记录继续顶班。
+            from pm.environments import recorded_abi_problem, selected_venv
+
+            environment = selected_venv(paths.repo_root())
+            problem = recorded_abi_problem(
+                paths.repo_root(), environment,
+                fact=fact if fact is not None else facts.get("venv"),
+            )
+            if problem:
+                raise InstallError(
+                    "venv",
+                    problem,
+                    "拒绝沿用一个 ABI 不符的已登记依赖环境；请用本解释器重建（`hermes pm install --repair`）",
+                )
         if change is not None:
             finish_publication(paths.repo_root())
         receipt.record_venv_rebuild(not current, "already in sync" if current else "")
@@ -974,7 +998,7 @@ def _sync_locked(extras, *, package, plugins, repair: bool, explicit: bool, ship
             raise _refuse_lazy("venv", str(extras) if extras else "venv out of sync")
         receipt.record_feature_list(enabled)
         _commit_selection(package, facts, change, enabled=enabled, stamp=stamp, inputs=inputs,
-                          current=current, repair=repair, explicit=explicit)
+                          current=current, repair=repair, explicit=explicit, fact=fact)
 
 
 def sync_venv(extras: Optional[list[str]] = None, *, explicit: bool = False,

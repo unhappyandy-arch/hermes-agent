@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shlex
+import sys
 from pathlib import Path
 
 from hermes_constants import get_default_hermes_root, project_venv_dir
@@ -371,6 +372,108 @@ def committed_venv(project_root: Path) -> Path | None:
     site-packages again whenever this install has no dependency facts.
     """
     return _recorded_venv(project_root) or payload_venv(project_root)
+
+
+def venv_abi_problem(venv_root: Path) -> str | None:
+    """None when ``venv_root`` was built for the running interpreter, else why not.
+
+    ZZR-82ce8ab1 修方案_hosted_room_worker_pydantic_core_v2 B1/B2 的 ABI 闸门
+    核心：venv 元数据登记（pm.install._commit_selection）只接受「本解释器生成」
+    的环境——pyvenv.cfg 的 Python 版本与现解释器 major.minor 一致，且二进制扩展
+    （*.pyd）的 cp 标签等于 sys.implementation.cache_tag；pydantic_core/ 下须存在
+    匹配 cache_tag 的 pyd。任一不满足按「环境损坏」处理：拒绝登记（B2）/不垫包
+    （B1），宁可 ImportError 显式报错，也不让错 ABI 的包混进 committed 记录。
+    """
+    current = f"{sys.version_info.major}.{sys.version_info.minor}"
+    cache_tag = (sys.implementation.cache_tag or "").lower()
+    # pyd 文件名用短 ABI 标签（cp314），cache_tag 是长标签（cpython-314），须归一化后比。
+    abi_short = cache_tag.replace("cpython-", "cp")
+    root = Path(venv_root)
+    cfg = root / "pyvenv.cfg"
+    if not cfg.is_file():
+        return f"环境损坏: pyvenv.cfg 缺失 ({cfg})"
+    version = None
+    for line in cfg.read_text(encoding="utf-8", errors="replace").splitlines():
+        key, _, value = line.partition("=")
+        if key.strip() in ("version", "version_info") and value.strip():
+            version = value.strip()
+            break
+    if version is None:
+        return f"环境损坏: pyvenv.cfg 无版本信息 ({cfg})"
+    if ".".join(version.split(".")[:2]) != current:
+        return f"环境损坏: venv Python {version} ≠ 现解释器 {current} ({sys.executable})"
+    site = site_packages(root)
+    if not site.is_dir():
+        return f"环境损坏: site-packages 缺失 ({site})"
+    matched_pydd = False
+    for pyd in site.rglob("*.pyd"):
+        match = re.search(r"\.(cp\d+[a-z]*)-[^.]*\.pyd$", pyd.name, re.IGNORECASE)
+        tag = match.group(1).lower() if match else ""
+        if tag and abi_short and tag != abi_short:
+            return (
+                f"环境损坏: 二进制扩展非本解释器生成: {pyd.name} "
+                f"(cp={tag}, 本解释器={cache_tag})"
+            )
+        if pyd.parent.name.lower() == "pydantic_core" and tag == abi_short:
+            matched_pydd = True
+    pc_dir = site / "pydantic_core"
+    if pc_dir.is_dir() and not matched_pydd:
+        return f"环境损坏: pydantic_core 下无匹配 {cache_tag} 的 pyd ({pc_dir})"
+    return None
+
+
+def _recorded_fact(project_root: Path, name: str = "venv") -> dict:
+    """facts.json 里某个包的记录；读不到就 ``{}``（消费点只做比对，不负责报错）。"""
+    try:
+        data = json.loads(runtime_facts_path(project_root).read_text(encoding="utf-8-sig"))
+        fact = data.get("packages", {}).get(name)
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return fact if isinstance(fact, dict) else {}
+
+
+def recorded_abi_problem(project_root: Path, venv_root: Path | None = None, *,
+                         fact: dict | None = None) -> str | None:
+    """记录里的 ``abi_tag``/``python`` 与本解释器不一致时的原因；一致返回 ``None``。
+
+    ZZR t_f8d88965（找茬 t_7486642d §四-3）：``abi_tag`` 的**唯一消费点**。这两个字段
+    此前只由 ``pm.install._commit_selection``（登记时 setdefault）与
+    ``pm.lock.Facts.record_state``（写进 facts.json）写入，全仓没有读取点，于是「一次错
+    ABI 登记」被 ``_runtime_state_matches`` 命中后的短路无限静默沿用。本函数供两处共用，
+    避免各写一套比对：
+
+    * B2：``pm.install._commit_selection`` 在 ``current=True``（stamp 命中）时复核；
+    * B1：``gateway.run._ensure_windows_gateway_venv_imports`` 在 committed 早退前复核。
+
+    只读 facts 记录与 ``pyvenv.cfg``（各一次小文件读取），**不扫 site-packages**：全盘
+    pyd 扫描仍是 :func:`venv_abi_problem` 的活（登记/垫包时刻用）。启动路径每次都要调，
+    必须便宜。把问题变成可行动的失败/告警（指向 ``pm install --repair``）是调用方的事。
+    """
+    root = Path(project_root)
+    venv = selected_venv(root) if venv_root is None else Path(venv_root)
+    if fact is None:
+        fact = _recorded_fact(root)
+    cache_tag = (sys.implementation.cache_tag or "").lower()
+    if isinstance(fact, dict):
+        tag = fact.get("abi_tag")
+        if isinstance(tag, str) and tag.strip() and cache_tag and tag.strip().lower() != cache_tag:
+            return (f"ABI 漂移: facts.json 记录 abi_tag={tag.strip()} ≠ 现解释器 {cache_tag}"
+                    f"（{root} 的依赖环境不是本解释器生成的）")
+        recorded_python = fact.get("python")
+        if isinstance(recorded_python, str) and recorded_python.strip():
+            parts = recorded_python.strip().split(".")
+            try:
+                recorded_minor = (int(parts[0]), int(parts[1]))
+            except (IndexError, ValueError):
+                recorded_minor = None
+            if recorded_minor is not None and recorded_minor != sys.version_info[:2]:
+                return (f"ABI 漂移: facts.json 记录 python={recorded_python.strip()} ≠ 现解释器 "
+                        f"{sys.version_info.major}.{sys.version_info.minor}")
+    found = venv_python_version(venv)
+    if found is not None and found != sys.version_info[:2]:
+        return (f"环境损坏: venv Python {found[0]}.{found[1]} ≠ 现解释器 "
+                f"{sys.version_info.major}.{sys.version_info.minor} ({venv})")
+    return None
 
 
 def _recorded_venv(project_root: Path) -> Path | None:

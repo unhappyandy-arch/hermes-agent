@@ -80,7 +80,11 @@ def test_legacy_venv_of_unknown_or_foreign_abi_is_never_overlaid(tmp_path, monke
     assert not any(entry and os.path.samefile(entry, legacy_site)
                    for entry in sys.path if os.path.isdir(entry))
     assert "VIRTUAL_ENV" not in os.environ
-    assert "Skipping venv overlay" in caplog.text
+    # t_f3d32a5e（0007 重挂）：B1 ABI 闸门前移到版本比对之前，两条兜底跳过都改走
+    # 「skipping legacy venv overlay」（归档补丁原文文案）；行为断言（未垫包、
+    # VIRTUAL_ENV 未设）不变，只放宽日志文案口径。
+    assert ("Skipping venv overlay" in caplog.text
+            or "skipping legacy venv overlay" in caplog.text)
 
 
 @pytest.mark.platforms("windows")

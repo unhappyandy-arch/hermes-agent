@@ -142,8 +142,12 @@ def _extract(plugin_dir: Path, module_name: str) -> dict[str, Any]:
         return {"error": moved}
     env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL", "TZ", "SYSTEMROOT") if key in os.environ}
     # Windows resolves Path.home() from USERPROFILE, never HOME: without it the child cannot start.
+    # ZZR local patch: same bare tools Python layout as plugin_host._env — `sys.executable -P` does
+    # not resolve the PM environment site-packages without an explicit PYTHONPATH entry.
+    sys_site = [os.path.abspath(p) for p in sys.path
+                if p and os.path.isabs(p) and os.path.basename(p).lower() == "site-packages" and os.path.isdir(p)]
     env.update(HOME=str(Path.home()), USERPROFILE=str(Path.home()), HERMES_HOME=home,
-               PYTHONPATH=repo_root,
+               PYTHONPATH=os.pathsep.join(dict.fromkeys([repo_root, *sys_site])),
                **{HOST_PROCESS_ENV: "1"})
     # -P and a trusted cwd: ``-m`` otherwise puts the launch directory ahead of PYTHONPATH, so a
     # ``hermes_cli/`` package in the directory Hermes was started from would run instead of ours.

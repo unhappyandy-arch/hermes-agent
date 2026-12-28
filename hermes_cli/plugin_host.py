@@ -212,7 +212,13 @@ class PluginHost:
         # (``PYTHONPATH=:/x``) would put that home back on the import path that -P keeps it off.
         inherited = env.get("PYTHONPATH")
         entries = [os.path.abspath(p or os.curdir) for p in inherited.split(os.pathsep)] if inherited else []
-        env["PYTHONPATH"] = os.pathsep.join([repo_root, *entries])
+        # ZZR local patch (PM bare-base-interpreter layout): sys.executable is the bare tools Python
+        # whose third-party packages sit in the PM environment site-packages, which arrived via
+        # PYTHONPATH and were stripped above. Re-add active site-packages dirs from sys.path so a
+        # `-P -m hermes_cli.plugin_host_child` child can import third-party deps without bootstrap.
+        sys_site = [os.path.abspath(p) for p in sys.path
+                    if p and os.path.isabs(p) and os.path.basename(p).lower() == "site-packages" and os.path.isdir(p)]
+        env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys([repo_root, *entries, *sys_site]))
         env.setdefault("HERMES_PLUGIN_HOST_LOG_LEVEL", "WARNING")
         from hermes_cli.plugin_isolation import HOST_PROCESS_ENV
         env[HOST_PROCESS_ENV] = "1"
